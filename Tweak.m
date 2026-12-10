@@ -60,21 +60,33 @@ static int CSKind(NSString *t) {
 }
 static CGFloat CSSize(NSString *t) { return CSKind(t) == 2 ? 150 : 84; }
 
-static NSString *CSGiphyKey(void) {
-    NSString *k = [NSUserDefaults.standardUserDefaults stringForKey:@"cs_giphy_key"];
-    if (k.length) return k;
-    NSString *b = @GIPHY_KEY;
-    return b.length ? b : @"dc6zaTOxFJmzC";   // Giphy's public demo key (rate limited) — replace via the 🔑 button
+static UIWindow *gOverlay;
+
+static void CSWatchOverlay(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (!gOverlay || gOverlay.hidden) return;
+        if (gOverlay.rootViewController.presentedViewController) CSWatchOverlay();
+        else gOverlay.hidden = YES;
+    });
 }
 
-static UIViewController *CSTopVC(void) {
-    UIWindow *win = nil;
-    for (UIScene *sc in UIApplication.sharedApplication.connectedScenes)
-        if ([sc isKindOfClass:UIWindowScene.class])
-            for (UIWindow *w in ((UIWindowScene *)sc).windows) if (w.isKeyWindow) win = w;
-    UIViewController *v = win.rootViewController;
-    while (v.presentedViewController) v = v.presentedViewController;
-    return v;
+// Presents from our own window above everything (the video player / room panel windows otherwise swallow touches).
+static void CSPresent(UIViewController *vc, UIView *anchor) {
+    if (gOverlay && gOverlay.rootViewController.presentedViewController) return;
+    UIWindowScene *sc = anchor.window.windowScene;
+    if (!sc) for (UIScene *x in UIApplication.sharedApplication.connectedScenes)
+        if ([x isKindOfClass:UIWindowScene.class]) { sc = (UIWindowScene *)x; break; }
+    if (!gOverlay) {
+        gOverlay = sc ? [[UIWindow alloc] initWithWindowScene:sc] : [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+        gOverlay.windowLevel = UIWindowLevelAlert + 100;
+        gOverlay.backgroundColor = UIColor.clearColor;
+        UIViewController *r = [UIViewController new];
+        r.view.backgroundColor = UIColor.clearColor;
+        gOverlay.rootViewController = r;
+    }
+    gOverlay.hidden = NO;
+    [gOverlay.rootViewController presentViewController:vc animated:YES completion:nil];
+    CSWatchOverlay();
 }
 
 #pragma mark - Caches / loading
@@ -177,6 +189,8 @@ static NSArray<NSString *> *CSFiles(NSString *pack) {
 static uint32_t rd32(const uint8_t *p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24); }
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
 
+static NSInteger gSkipBig;
+
 static NSInteger CSUnzip(NSString *zipPath, NSString *dest) {
     NSData *z = [NSData dataWithContentsOfFile:zipPath options:NSDataReadingMappedIfSafe error:nil];
     if (z.length < 22) return 0;
@@ -185,6 +199,7 @@ static NSInteger CSUnzip(NSString *zipPath, NSString *dest) {
     for (long i = n - 22; i >= 0 && i >= n - 22 - 65535; i--) if (rd32(b + i) == 0x06054b50) { e = i; break; }
     if (e < 0) return 0;
     uint16_t cnt = rd16(b + e + 10); uint32_t cdOff = rd32(b + e + 16);
+    gSkipBig = 0;
     NSFileManager *fm = NSFileManager.defaultManager;
     [fm removeItemAtPath:dest error:nil];
     [fm createDirectoryAtPath:dest withIntermediateDirectories:YES attributes:nil error:nil];
@@ -203,7 +218,8 @@ static NSInteger CSUnzip(NSString *zipPath, NSString *dest) {
         if ([base hasPrefix:@"."]) continue;
         NSString *ext = base.pathExtension.lowercaseString;
         if (![exts containsObject:ext]) continue;
-        if (usz == 0 || usz > 4000000) continue;
+        if (usz > 4000000) { gSkipBig++; continue; }
+        if (usz == 0) continue;
         if ((long)lo + 30 > n || rd32(b + lo) != 0x04034b50) continue;
         long ds = (long)lo + 30 + rd16(b + lo + 26) + rd16(b + lo + 28);
         if (ds + (long)csz > n) continue;
@@ -348,18 +364,14 @@ static double new_height(id self, SEL _cmd, NSDictionary *msg, double w) {
 
 #pragma mark - Picker sheet
 
-@interface CSSheet : UIView <UICollectionViewDataSource, UICollectionViewDelegateFlowLayout, UITextFieldDelegate, UIDocumentPickerDelegate>
+@interface CSSheet : UIView <UICollectionViewDataSource, UICollectionViewDelegateFlowLayout, UIDocumentPickerDelegate>
 @property (nonatomic, weak) UIView *panel;
-@property (nonatomic, strong) UISegmentedControl *seg;
-@property (nonatomic, strong) UIButton *closeB, *keyB;
+@property (nonatomic, strong) UILabel *titleL, *status;
+@property (nonatomic, strong) UIButton *closeB;
 @property (nonatomic, strong) UIScrollView *packBar;
-@property (nonatomic, strong) UICollectionView *stk, *gifs;
-@property (nonatomic, strong) UITextField *q;
-@property (nonatomic, strong) UILabel *status;
+@property (nonatomic, strong) UICollectionView *stk;
 @property (nonatomic, strong) NSArray<NSString *> *packs, *files;
-@property (nonatomic, strong) NSArray<NSDictionary *> *results;
 @property (nonatomic, copy) NSString *selPack;
-@property (nonatomic, strong) NSURLSessionDataTask *task;
 @property (nonatomic, assign) BOOL busy;
 @end
 
@@ -396,10 +408,11 @@ static void CSPlaceSheet(UIView *panel) {
     self.layer.cornerRadius = 16; self.clipsToBounds = YES;
     self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
 
-    _seg = [[UISegmentedControl alloc] initWithItems:@[@"ستيكرات", @"GIF"]];
-    _seg.selectedSegmentIndex = 0;
-    [_seg addTarget:self action:@selector(segChanged) forControlEvents:UIControlEventValueChanged];
-    [self addSubview:_seg];
+    _titleL = [UILabel new];
+    _titleL.text = @"الستيكرات";
+    _titleL.textColor = UIColor.whiteColor;
+    _titleL.font = [UIFont systemFontOfSize:16 weight:UIFontWeightBold];
+    [self addSubview:_titleL];
 
     _closeB = [UIButton buttonWithType:UIButtonTypeSystem];
     [_closeB setTitle:@"✕" forState:UIControlStateNormal];
@@ -418,39 +431,11 @@ static void CSPlaceSheet(UIView *panel) {
     [_stk registerClass:UICollectionViewCell.class forCellWithReuseIdentifier:@"s"];
     [self addSubview:_stk];
 
-    _q = [UITextField new];
-    _q.attributedPlaceholder = [[NSAttributedString alloc] initWithString:@"ابحث عن GIF أو الصق رابط"
-        attributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:1 alpha:0.45]}];
-    _q.textColor = UIColor.whiteColor;
-    _q.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12];
-    _q.layer.cornerRadius = 10;
-    _q.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 10, 10)]; _q.leftViewMode = UITextFieldViewModeAlways;
-    _q.clearButtonMode = UITextFieldViewModeWhileEditing;
-    _q.returnKeyType = UIReturnKeySearch;
-    _q.autocapitalizationType = UITextAutocapitalizationTypeNone;
-    _q.autocorrectionType = UITextAutocorrectionTypeNo;
-    _q.delegate = self; _q.hidden = YES;
-    [self addSubview:_q];
-
-    _keyB = [UIButton buttonWithType:UIButtonTypeSystem];
-    [_keyB setTitle:@"🔑" forState:UIControlStateNormal];
-    _keyB.titleLabel.font = [UIFont systemFontOfSize:18];
-    [_keyB addTarget:self action:@selector(askKey) forControlEvents:UIControlEventTouchUpInside];
-    _keyB.hidden = YES;
-    [self addSubview:_keyB];
-
-    UICollectionViewFlowLayout *l2 = [UICollectionViewFlowLayout new];
-    l2.minimumInteritemSpacing = 6; l2.minimumLineSpacing = 6; l2.sectionInset = UIEdgeInsetsMake(4, 8, 8, 8);
-    _gifs = [[UICollectionView alloc] initWithFrame:CGRectZero collectionViewLayout:l2];
-    _gifs.backgroundColor = UIColor.clearColor; _gifs.dataSource = self; _gifs.delegate = self; _gifs.hidden = YES;
-    [_gifs registerClass:UICollectionViewCell.class forCellWithReuseIdentifier:@"g"];
-    [self addSubview:_gifs];
-
     _status = [UILabel new];
     _status.textColor = [UIColor colorWithWhite:1 alpha:0.85];
     _status.font = [UIFont systemFontOfSize:13];
     _status.textAlignment = NSTextAlignmentCenter;
-    _status.numberOfLines = 2;
+    _status.numberOfLines = 3;
     _status.hidden = YES;
     [self addSubview:_status];
 
@@ -461,30 +446,18 @@ static void CSPlaceSheet(UIView *panel) {
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGFloat W = self.bounds.size.width, H = self.bounds.size.height;
-    _seg.frame = CGRectMake(8, 8, MIN(180, W - 60), 30);
+    _titleL.frame = CGRectMake(12, 8, W - 70, 30);
     _closeB.frame = CGRectMake(W - 44, 4, 40, 38);
     _packBar.frame = CGRectMake(0, 44, W, 36);
     _stk.frame = CGRectMake(0, 84, W, H - 84);
-    _q.frame = CGRectMake(8, 44, W - 56, 34);
-    _keyB.frame = CGRectMake(W - 44, 42, 40, 38);
-    _gifs.frame = CGRectMake(0, 104, W, H - 104);
-    _status.frame = CGRectMake(12, 84, W - 24, 36);
-    if (!_stk.hidden && !_status.hidden) _status.center = CGPointMake(W / 2, H / 2 + 20);
+    _status.frame = CGRectMake(12, 0, W - 24, 56);
+    _status.center = CGPointMake(W / 2, 84 + (H - 84) / 2);
     [_stk.collectionViewLayout invalidateLayout];
-    [_gifs.collectionViewLayout invalidateLayout];
 }
 
 - (void)say:(NSString *)s { _status.text = s; _status.hidden = !s.length; [self setNeedsLayout]; }
 
 - (void)close { [self endEditing:YES]; [self removeFromSuperview]; if (gSheet == self) gSheet = nil; }
-
-- (void)segChanged {
-    BOOL g = _seg.selectedSegmentIndex == 1;
-    _stk.hidden = g; _packBar.hidden = g; _q.hidden = !g; _gifs.hidden = !g; _keyB.hidden = !g;
-    [self say:nil];
-    if (g) { if (!_results) [self search:@""]; }
-    else [self reloadPacks];
-}
 
 - (void)send:(NSString *)token {
     UITextField *f = [(NSObject *)_panel valueForKey:@"_field"];
@@ -529,7 +502,7 @@ static void CSPlaceSheet(UIView *panel) {
     }
     _packBar.contentSize = CGSizeMake(x + 8, 34);
     [_stk reloadData];
-    [self say:_packs.count ? nil : @"اضغط ＋ ZIP لاستيراد حزمة ستيكرات (صور / GIF)"];
+    [self say:_packs.count ? nil : @"اضغط ＋ ZIP لاستيراد حزمة ستيكرات (صور png / jpg / webp / gif)"];
 }
 
 - (void)packTap:(UIButton *)b {
@@ -538,58 +511,65 @@ static void CSPlaceSheet(UIView *panel) {
     [self reloadPacks];
 }
 
-- (void)packHold:(UILongPressGestureRecognizer *)g {
-    if (g.state != UIGestureRecognizerStateBegan) return;
-    NSString *pack = _packs[g.view.tag - 1];
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"حذف الحزمة؟" message:pack preferredStyle:UIAlertControllerStyleAlert];
-    __weak CSSheet *ws = self;
-    [a addAction:[UIAlertAction actionWithTitle:@"حذف" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) {
-        [NSFileManager.defaultManager removeItemAtPath:[CSRoot() stringByAppendingPathComponent:pack] error:nil];
-        [ws reloadPacks];
-    }]];
-    [a addAction:[UIAlertAction actionWithTitle:@"إلغاء" style:UIAlertActionStyleCancel handler:nil]];
-    [CSTopVC() presentViewController:a animated:YES completion:nil];
-}
-
-- (void)importZip {
-    UIDocumentPickerViewController *pk = [[UIDocumentPickerViewController alloc]
-        initWithDocumentTypes:@[@"public.zip-archive", @"com.pkware.zip-archive", @"public.archive"] inMode:UIDocumentPickerModeImport];
-    pk.delegate = self;
-    [CSTopVC() presentViewController:pk animated:YES completion:nil];
-}
-
-- (void)documentPicker:(UIDocumentPickerViewController *)c didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
-    NSURL *u = urls.firstObject;
-    if (!u) return;
-    NSString *stem = [[u.lastPathComponent stringByDeletingPathExtension] stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
-    if (!stem.length) stem = @"Pack";
-    if (stem.length > 24) stem = [stem substringToIndex:24];
-    [self say:@"جاري الاستيراد…"];
-    __weak CSSheet *ws = self;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSInteger n = CSUnzip(u.path, [CSRoot() stringByAppendingPathComponent:stem]);
-        if (n == 0) [NSFileManager.defaultManager removeItemAtPath:[CSRoot() stringByAppendingPathComponent:stem] error:nil];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (n > 0) ws.selPack = stem;
-            [ws reloadPacks];
-            if (n == 0) [ws say:@"ما لقيت صور داخل الـ ZIP (png / jpg / gif / webp)"];
-        });
-    });
-}
-
-- (void)stickerHold:(UILongPressGestureRecognizer *)g {
-    if (g.state != UIGestureRecognizerStateBegan) return;
-    NSIndexPath *ip = [_stk indexPathForCell:(UICollectionViewCell *)g.view];
-    if (!ip) return;
-    NSString *path = _files[ip.item];
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"حذف الستيكر؟" message:nil preferredStyle:UIAlertControllerStyleAlert];
+- (void)confirmDelete:(NSString *)title path:(NSString *)path {
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:title message:nil preferredStyle:UIAlertControllerStyleAlert];
     __weak CSSheet *ws = self;
     [a addAction:[UIAlertAction actionWithTitle:@"حذف" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) {
         [NSFileManager.defaultManager removeItemAtPath:path error:nil];
         [ws reloadPacks];
     }]];
     [a addAction:[UIAlertAction actionWithTitle:@"إلغاء" style:UIAlertActionStyleCancel handler:nil]];
-    [CSTopVC() presentViewController:a animated:YES completion:nil];
+    CSPresent(a, self);
+}
+
+- (void)packHold:(UILongPressGestureRecognizer *)g {
+    if (g.state != UIGestureRecognizerStateBegan) return;
+    NSString *pack = _packs[g.view.tag - 1];
+    [self confirmDelete:[@"حذف الحزمة: " stringByAppendingString:pack] path:[CSRoot() stringByAppendingPathComponent:pack]];
+}
+
+- (void)stickerHold:(UILongPressGestureRecognizer *)g {
+    if (g.state != UIGestureRecognizerStateBegan) return;
+    NSIndexPath *ip = [_stk indexPathForCell:(UICollectionViewCell *)g.view];
+    if (ip) [self confirmDelete:@"حذف الستيكر؟" path:_files[ip.item]];
+}
+
+- (void)importZip {
+    UIDocumentPickerViewController *pk = [[UIDocumentPickerViewController alloc]
+        initWithDocumentTypes:@[@"public.zip-archive", @"com.pkware.zip-archive", @"public.archive", @"public.data"] inMode:UIDocumentPickerModeImport];
+    pk.delegate = self;
+    pk.allowsMultipleSelection = NO;
+    CSPresent(pk, self);
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)c didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    NSURL *u = urls.firstObject;
+    if (!u) return;
+    BOOL scoped = [u startAccessingSecurityScopedResource];
+    NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSUUID.UUID.UUIDString stringByAppendingString:@".zip"]];
+    NSError *err = nil;
+    [NSFileManager.defaultManager removeItemAtPath:tmp error:nil];
+    BOOL ok = [NSFileManager.defaultManager copyItemAtPath:u.path toPath:tmp error:&err];
+    if (scoped) [u stopAccessingSecurityScopedResource];
+    if (!ok) { [self say:@"ما كدرت أقرأ الملف. إذا هو على iCloud نزّله أولاً"]; return; }
+    NSString *stem = [[u.lastPathComponent stringByDeletingPathExtension] stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
+    if (!stem.length) stem = @"Pack";
+    if (stem.length > 24) stem = [stem substringToIndex:24];
+    [self say:@"جاري الاستيراد…"];
+    __weak CSSheet *ws = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *dest = [CSRoot() stringByAppendingPathComponent:stem];
+        NSInteger n = CSUnzip(tmp, dest);
+        NSInteger big = gSkipBig;
+        [NSFileManager.defaultManager removeItemAtPath:tmp error:nil];
+        if (n == 0) [NSFileManager.defaultManager removeItemAtPath:dest error:nil];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (n > 0) ws.selPack = stem;
+            [ws reloadPacks];
+            if (n == 0) [ws say:big ? @"كل الصور أكبر من 4MB" : @"ما لقيت صور داخل الـ ZIP (png / jpg / gif / webp)"];
+            else if (big) [ws say:[NSString stringWithFormat:@"تم استيراد %ld صورة (تخطيت %ld أكبر من 4MB)", (long)n, (long)big]];
+        });
+    });
 }
 
 - (void)sendFile:(NSString *)path {
@@ -605,109 +585,39 @@ static void CSPlaceSheet(UIView *panel) {
     });
 }
 
-#pragma mark Giphy
+#pragma mark Collection
 
-- (void)askKey {
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"مفتاح Giphy" message:@"الصق الـ API key من developers.giphy.com" preferredStyle:UIAlertControllerStyleAlert];
-    [a addTextFieldWithConfigurationHandler:^(UITextField *t) {
-        t.text = [NSUserDefaults.standardUserDefaults stringForKey:@"cs_giphy_key"];
-        t.autocapitalizationType = UITextAutocapitalizationTypeNone; t.autocorrectionType = UITextAutocorrectionTypeNo;
-    }];
-    __weak CSSheet *ws = self;
-    [a addAction:[UIAlertAction actionWithTitle:@"حفظ" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
-        NSString *k = [a.textFields.firstObject.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        [NSUserDefaults.standardUserDefaults setObject:k forKey:@"cs_giphy_key"];
-        ws.results = nil; [ws search:ws.q.text ?: @""];
-    }]];
-    [a addAction:[UIAlertAction actionWithTitle:@"إلغاء" style:UIAlertActionStyleCancel handler:nil]];
-    [CSTopVC() presentViewController:a animated:YES completion:nil];
-}
-
-- (void)search:(NSString *)s {
-    [_task cancel];
-    NSString *key = CSGiphyKey();
-    NSString *enc = [s stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet] ?: @"";
-    NSString *u = s.length
-        ? [NSString stringWithFormat:@"https://api.giphy.com/v1/gifs/search?api_key=%@&limit=40&rating=pg-13&q=%@", key, enc]
-        : [NSString stringWithFormat:@"https://api.giphy.com/v1/gifs/trending?api_key=%@&limit=40&rating=pg-13", key];
-    [self say:@"جاري البحث…"];
-    __weak CSSheet *ws = self;
-    _task = [NSURLSession.sharedSession dataTaskWithURL:[NSURL URLWithString:u] completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
-        if (e.code == NSURLErrorCancelled) return;
-        NSDictionary *j = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
-        NSMutableArray *out = [NSMutableArray array];
-        if ([j isKindOfClass:NSDictionary.class] && [j[@"data"] isKindOfClass:NSArray.class])
-            for (NSDictionary *it in j[@"data"]) {
-                NSString *gid = it[@"id"];
-                NSString *th = it[@"images"][@"fixed_width_small_still"][@"url"] ?: it[@"images"][@"fixed_width_still"][@"url"];
-                if (gid.length && th.length) [out addObject:@{@"id": gid, @"thumb": th}];
-            }
-        NSInteger code = [j[@"meta"][@"status"] integerValue];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            ws.results = out; [ws.gifs reloadData];
-            if (out.count) [ws say:nil];
-            else if (!d) [ws say:@"ما كدرت أتصل بـ Giphy. تحقق من الإنترنت"];
-            else if (code == 401 || code == 403 || code == 429) [ws say:[NSString stringWithFormat:@"Giphy رفض المفتاح (%ld). اضغط 🔑 والصق مفتاحك", (long)code]];
-            else [ws say:@"لا توجد نتائج"];
-        });
-    }];
-    [_task resume];
-}
-
-- (BOOL)textFieldShouldReturn:(UITextField *)tf {
-    NSString *t = [tf.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if ([t hasPrefix:@"http"]) {
-        NSString *tok = [kImg stringByAppendingString:t];
-        if (CSKind(tok) == 2 && tok.length <= 295) { [self send:tok]; return YES; }
-        tf.text = @""; [self say:@"الرابط غير مدعوم (Giphy / Tenor / Imgur فقط)"];
-        return YES;
-    }
-    [tf resignFirstResponder];
-    [self search:t];
-    return YES;
-}
-
-#pragma mark Collections
-
-- (NSInteger)collectionView:(UICollectionView *)cv numberOfItemsInSection:(NSInteger)s {
-    return cv == _stk ? (NSInteger)_files.count : (NSInteger)_results.count;
-}
+- (NSInteger)collectionView:(UICollectionView *)cv numberOfItemsInSection:(NSInteger)s { return (NSInteger)_files.count; }
 
 - (CGSize)collectionView:(UICollectionView *)cv layout:(UICollectionViewLayout *)l sizeForItemAtIndexPath:(NSIndexPath *)ip {
     CGFloat W = cv.bounds.size.width - 16;
-    NSInteger cols = cv == _stk ? MAX(3, (NSInteger)(W / 84)) : MAX(2, (NSInteger)(W / 120));
+    NSInteger cols = MAX(3, (NSInteger)(W / 84));
     CGFloat w = floor((W - 6 * (cols - 1)) / cols);
-    return CGSizeMake(w, cv == _stk ? w : w * 0.75);
+    return CGSizeMake(w, w);
 }
 
 - (UICollectionViewCell *)collectionView:(UICollectionView *)cv cellForItemAtIndexPath:(NSIndexPath *)ip {
-    BOOL isStk = cv == _stk;
-    UICollectionViewCell *c = [cv dequeueReusableCellWithReuseIdentifier:(isStk ? @"s" : @"g") forIndexPath:ip];
+    UICollectionViewCell *c = [cv dequeueReusableCellWithReuseIdentifier:@"s" forIndexPath:ip];
     UIImageView *iv = (UIImageView *)[c.contentView viewWithTag:77];
     if (!iv) {
         iv = [[UIImageView alloc] initWithFrame:c.contentView.bounds];
         iv.tag = 77;
-        iv.contentMode = isStk ? UIViewContentModeScaleAspectFit : UIViewContentModeScaleAspectFill;
+        iv.contentMode = UIViewContentModeScaleAspectFit;
         iv.clipsToBounds = YES; iv.layer.cornerRadius = 8;
         iv.backgroundColor = [UIColor colorWithWhite:1 alpha:0.08];
         iv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         [c.contentView addSubview:iv];
-        if (isStk) [c addGestureRecognizer:[[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(stickerHold:)]];
+        [c addGestureRecognizer:[[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(stickerHold:)]];
     }
     iv.image = nil;
-    NSString *tag = isStk ? _files[ip.item] : _results[ip.item][@"id"];
-    iv.accessibilityIdentifier = tag;
+    NSString *path = _files[ip.item];
+    iv.accessibilityIdentifier = path;
     __weak UIImageView *wiv = iv;
-    void (^set)(UIImage *) = ^(UIImage *img) { if ([wiv.accessibilityIdentifier isEqualToString:tag]) wiv.image = img; };
-    if (isStk) CSThumb(tag, set);
-    else CSLoad([NSURL URLWithString:_results[ip.item][@"thumb"]], NO, set);
+    CSThumb(path, ^(UIImage *img) { if ([wiv.accessibilityIdentifier isEqualToString:path]) wiv.image = img; });
     return c;
 }
 
-- (void)collectionView:(UICollectionView *)cv didSelectItemAtIndexPath:(NSIndexPath *)ip {
-    if (cv == _stk) [self sendFile:_files[ip.item]];
-    else [self send:[kGif stringByAppendingString:_results[ip.item][@"id"]]];
-}
+- (void)collectionView:(UICollectionView *)cv didSelectItemAtIndexPath:(NSIndexPath *)ip { [self sendFile:_files[ip.item]]; }
 
 @end
 
