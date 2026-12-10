@@ -1,0 +1,44 @@
+name: Build CinemanaStickers dylib
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile dylib
+        env:
+          GIPHY_KEY: ${{ secrets.GIPHY_KEY }}
+        run: |
+          xcrun -sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc -O2 \
+            -miphoneos-version-min=13.0 \
+            -framework UIKit -framework Foundation -framework ImageIO -framework CoreGraphics \
+            -install_name @executable_path/CinemanaStickers.dylib \
+            -DGIPHY_KEY="\"${GIPHY_KEY}\"" \
+            -o CinemanaStickers.dylib Tweak.m 2>&1 | tee build.log
+          codesign -f -s - CinemanaStickers.dylib
+          file CinemanaStickers.dylib
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: CinemanaStickers
+          path: |
+            CinemanaStickers.dylib
+            build.log
+
+      - name: Publish dylib to dist branch
+        run: |
+          mkdir out && cp CinemanaStickers.dylib out/ && cd out
+          git init -q -b dist
+          git config user.name ci; git config user.email ci@users.noreply.github.com
+          git add -A && git commit -qm "build ${GITHUB_RUN_NUMBER}"
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${GITHUB_REPOSITORY}.git" dist
