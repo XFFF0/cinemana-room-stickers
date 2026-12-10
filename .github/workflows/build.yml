@@ -20,7 +20,7 @@ jobs:
         run: |
           xcrun -sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc -O2 \
             -miphoneos-version-min=13.0 \
-            -framework UIKit -framework Foundation -framework ImageIO -framework CoreGraphics \
+            -framework UIKit -framework Foundation -framework ImageIO -framework CoreGraphics -lz \
             -install_name @executable_path/CinemanaStickers.dylib \
             -DGIPHY_KEY="\"${GIPHY_KEY}\"" \
             -o CinemanaStickers.dylib Tweak.m 2>&1 | tee build.log
