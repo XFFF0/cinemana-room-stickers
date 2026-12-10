@@ -189,6 +189,103 @@ static NSArray<NSString *> *CSFiles(NSString *pack) {
 static uint32_t rd32(const uint8_t *p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24); }
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
 
+
+#pragma mark - Shrinking big images on import
+
+static double CSDelayAt(CGImageSourceRef s, size_t i) {
+    double delay = 0.1;
+    CFDictionaryRef p = CGImageSourceCopyPropertiesAtIndex(s, i, NULL);
+    if (p) {
+        CFDictionaryRef g = CFDictionaryGetValue(p, kCGImagePropertyGIFDictionary);
+        if (g) {
+            NSNumber *v = (__bridge NSNumber *)CFDictionaryGetValue(g, kCGImagePropertyGIFUnclampedDelayTime);
+            if (!v || v.doubleValue <= 0.011) v = (__bridge NSNumber *)CFDictionaryGetValue(g, kCGImagePropertyGIFDelayTime);
+            if (v && v.doubleValue > 0.011) delay = v.doubleValue;
+        }
+        CFRelease(p);
+    }
+    return delay;
+}
+
+static CGImageRef CSThumbAt(CGImageSourceRef s, size_t i, CGFloat maxPx) {
+    NSDictionary *o = @{(id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+                        (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+                        (id)kCGImageSourceThumbnailMaxPixelSize: @(maxPx)};
+    return CGImageSourceCreateThumbnailAtIndex(s, i, (__bridge CFDictionaryRef)o);
+}
+
+static NSData *CSBuildGIF(CGImageSourceRef s, size_t n, size_t step, CGFloat maxPx) {
+    NSMutableData *out = [NSMutableData data];
+    size_t cnt = (n + step - 1) / step;
+    CGImageDestinationRef dst = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)out, (CFStringRef)@"com.compuserve.gif", cnt, NULL);
+    if (!dst) return nil;
+    CGImageDestinationSetProperties(dst, (__bridge CFDictionaryRef)@{(id)kCGImagePropertyGIFDictionary: @{(id)kCGImagePropertyGIFLoopCount: @0}});
+    for (size_t i = 0; i < n; i += step) {
+        CGImageRef cg = CSThumbAt(s, i, maxPx);
+        if (!cg) continue;
+        NSDictionary *fp = @{(id)kCGImagePropertyGIFDictionary: @{(id)kCGImagePropertyGIFDelayTime: @(CSDelayAt(s, i) * step)}};
+        CGImageDestinationAddImage(dst, cg, (__bridge CFDictionaryRef)fp);
+        CGImageRelease(cg);
+    }
+    BOOL ok = CGImageDestinationFinalize(dst);
+    CFRelease(dst);
+    return ok ? out : nil;
+}
+
+static NSData *CSEncodeStill(CGImageRef cg, BOOL alpha) {
+    NSMutableData *out = [NSMutableData data];
+    CGImageDestinationRef dst = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)out, (CFStringRef)(alpha ? @"public.png" : @"public.jpeg"), 1, NULL);
+    if (!dst) return nil;
+    NSDictionary *o = alpha ? nil : @{(id)kCGImageDestinationLossyCompressionQuality: @0.85};
+    CGImageDestinationAddImage(dst, cg, (__bridge CFDictionaryRef)o);
+    BOOL ok = CGImageDestinationFinalize(dst);
+    CFRelease(dst);
+    return ok ? out : nil;
+}
+
+// Returns data <= ~3.5MB (and max 512px side), or nil if it can't be made small enough.
+static NSData *CSShrink(NSData *d, NSString *ext, NSString **outExt) {
+    CGImageSourceRef s = CGImageSourceCreateWithData((__bridge CFDataRef)d, NULL);
+    if (!s) return nil;
+    size_t n = CGImageSourceGetCount(s);
+    if (!n) { CFRelease(s); return nil; }
+    CFDictionaryRef p0 = CGImageSourceCopyPropertiesAtIndex(s, 0, NULL);
+    double w = 0, h = 0; BOOL alpha = NO;
+    if (p0) {
+        w = [(__bridge NSNumber *)CFDictionaryGetValue(p0, kCGImagePropertyPixelWidth) doubleValue];
+        h = [(__bridge NSNumber *)CFDictionaryGetValue(p0, kCGImagePropertyPixelHeight) doubleValue];
+        NSNumber *a = (__bridge NSNumber *)CFDictionaryGetValue(p0, kCGImagePropertyHasAlpha);
+        alpha = a.boolValue;
+        CFRelease(p0);
+    }
+    double mx = MAX(w, h);
+    NSData *res = nil;
+    if (d.length <= 1000000 && mx <= 512 && ![ext isEqualToString:@"webp"]) {
+        res = d;
+    } else if (n > 1) {                                  // animated → rebuild as GIF
+        *outExt = @"gif";
+        size_t base = n > 120 ? (n + 119) / 120 : 1;
+        for (NSNumber *px in @[@512, @400, @300, @220]) {
+            for (size_t k = 0; k < 3 && !res; k++) {
+                NSData *g = CSBuildGIF(s, n, base * (k + 1), MIN(px.doubleValue, MAX(mx, 64)));
+                if (g.length && g.length <= 3500000) res = g;
+            }
+            if (res) break;
+        }
+    } else {                                             // still image
+        *outExt = alpha ? @"png" : @"jpg";
+        for (NSNumber *px in @[@512, @384, @256]) {
+            CGImageRef cg = CSThumbAt(s, 0, MIN(px.doubleValue, MAX(mx, 64)));
+            if (!cg) continue;
+            NSData *e = CSEncodeStill(cg, alpha);
+            CGImageRelease(cg);
+            if (e.length && e.length <= 3500000) { res = e; break; }
+        }
+    }
+    CFRelease(s);
+    return res;
+}
+
 static NSInteger gSkipBig;
 
 static NSInteger CSUnzip(NSString *zipPath, NSString *dest) {
@@ -218,7 +315,7 @@ static NSInteger CSUnzip(NSString *zipPath, NSString *dest) {
         if ([base hasPrefix:@"."]) continue;
         NSString *ext = base.pathExtension.lowercaseString;
         if (![exts containsObject:ext]) continue;
-        if (usz > 4000000) { gSkipBig++; continue; }
+        if (usz > 40000000) { gSkipBig++; continue; }
         if (usz == 0) continue;
         if ((long)lo + 30 > n || rd32(b + lo) != 0x04034b50) continue;
         long ds = (long)lo + 30 + rd16(b + lo + 26) + rd16(b + lo + 28);
@@ -237,12 +334,15 @@ static NSInteger CSUnzip(NSString *zipPath, NSString *dest) {
             if (r != Z_STREAM_END) continue;
             out.length = tot;
         } else continue;
+        NSString *ext2 = ext;
+        NSData *fin = CSShrink(out, ext, &ext2);
+        if (!fin.length) { gSkipBig++; continue; }
         NSString *stem = [[[base stringByDeletingPathExtension] componentsSeparatedByCharactersInSet:
                            [[NSCharacterSet alphanumericCharacterSet] invertedSet]] componentsJoinedByString:@""];
         if (stem.length > 20) stem = [stem substringToIndex:20];
         if (!stem.length) stem = @"s";
-        NSString *fn = [NSString stringWithFormat:@"%03ld_%@.%@", (long)made, stem, ext];
-        if ([out writeToFile:[dest stringByAppendingPathComponent:fn] atomically:YES]) made++;
+        NSString *fn = [NSString stringWithFormat:@"%03ld_%@.%@", (long)made, stem, ext2];
+        if ([fin writeToFile:[dest stringByAppendingPathComponent:fn] atomically:YES]) made++;
     }
     return made;
 }
@@ -566,8 +666,8 @@ static void CSPlaceSheet(UIView *panel) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (n > 0) ws.selPack = stem;
             [ws reloadPacks];
-            if (n == 0) [ws say:big ? @"كل الصور أكبر من 4MB" : @"ما لقيت صور داخل الـ ZIP (png / jpg / gif / webp)"];
-            else if (big) [ws say:[NSString stringWithFormat:@"تم استيراد %ld صورة (تخطيت %ld أكبر من 4MB)", (long)n, (long)big]];
+            if (n == 0) [ws say:big ? @"ما كدرت أصغّر الصور" : @"ما لقيت صور داخل الـ ZIP (png / jpg / gif / webp)"];
+            else if (big) [ws say:[NSString stringWithFormat:@"تم استيراد %ld صورة (تخطيت %ld ما كدرت أصغّرها)", (long)n, (long)big]];
         });
     });
 }
