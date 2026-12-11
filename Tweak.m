@@ -26,7 +26,7 @@ static const char kHidKey;
 static BOOL CSHostAllowed(NSURL *u) {
     if (![u.scheme.lowercaseString isEqualToString:@"https"]) return NO;
     NSString *h = u.host.lowercaseString;
-    for (NSString *ok in @[@"giphy.com", @"tenor.com", @"imgur.com", @"catbox.moe"]) {
+    for (NSString *ok in @[@"giphy.com", @"tenor.com", @"imgur.com", @"catbox.moe", @"tmpfiles.org"]) {
         if ([h isEqualToString:ok] || [h hasSuffix:[@"." stringByAppendingString:ok]]) return YES;
     }
     return NO;
@@ -347,40 +347,89 @@ static NSInteger CSUnzip(NSString *zipPath, NSString *dest) {
     return made;
 }
 
-#pragma mark - Upload (temporary host) for imported stickers
+#pragma mark - Upload (host fallbacks) for imported stickers
 
-static void CSUpload(NSString *path, void (^done)(NSString *url)) {
-    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
-    NSDictionary *hit = [ud dictionaryForKey:@"cs_upload_cache"][path];
-    if (hit && [NSDate date].timeIntervalSince1970 - [hit[@"ts"] doubleValue] < 68 * 3600) { done(hit[@"url"]); return; }
-    NSData *data = [NSData dataWithContentsOfFile:path];
-    if (!data.length || data.length > 4000000) { done(nil); return; }
+// Tries several free file hosts in order; reports the reason when all fail.
+static void CSPostFile(NSString *urlStr, NSDictionary *fields, NSString *fileField, NSString *path, NSData *data,
+                       void (^done)(NSData *resp, NSInteger code, NSString *err)) {
     NSString *bd = [@"----cs" stringByAppendingString:NSUUID.UUID.UUIDString];
     NSMutableData *body = [NSMutableData data];
-    void (^field)(NSString *, NSString *) = ^(NSString *k, NSString *v) {
-        [body appendData:[[NSString stringWithFormat:@"--%@\r\nContent-Disposition: form-data; name=\"%@\"\r\n\r\n%@\r\n", bd, k, v] dataUsingEncoding:NSUTF8StringEncoding]];
-    };
-    field(@"reqtype", @"fileupload");
-    field(@"time", @"72h");
+    for (NSString *k in fields)
+        [body appendData:[[NSString stringWithFormat:@"--%@\r\nContent-Disposition: form-data; name=\"%@\"\r\n\r\n%@\r\n", bd, k, fields[k]] dataUsingEncoding:NSUTF8StringEncoding]];
     NSString *fname = [@"s." stringByAppendingString:path.pathExtension.lowercaseString];
-    [body appendData:[[NSString stringWithFormat:@"--%@\r\nContent-Disposition: form-data; name=\"fileToUpload\"; filename=\"%@\"\r\nContent-Type: application/octet-stream\r\n\r\n", bd, fname] dataUsingEncoding:NSUTF8StringEncoding]];
+    NSString *mime = [path.pathExtension.lowercaseString isEqualToString:@"gif"] ? @"image/gif"
+                   : [path.pathExtension.lowercaseString isEqualToString:@"png"] ? @"image/png" : @"image/jpeg";
+    [body appendData:[[NSString stringWithFormat:@"--%@\r\nContent-Disposition: form-data; name=\"%@\"; filename=\"%@\"\r\nContent-Type: %@\r\n\r\n", bd, fileField, fname, mime] dataUsingEncoding:NSUTF8StringEncoding]];
     [body appendData:data];
     [body appendData:[[NSString stringWithFormat:@"\r\n--%@--\r\n", bd] dataUsingEncoding:NSUTF8StringEncoding]];
-    NSMutableURLRequest *rq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://litterbox.catbox.moe/resources/internals/api.php"]];
-    rq.HTTPMethod = @"POST"; rq.timeoutInterval = 40;
+    NSMutableURLRequest *rq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlStr]];
+    rq.HTTPMethod = @"POST"; rq.timeoutInterval = 45;
     [rq setValue:[@"multipart/form-data; boundary=" stringByAppendingString:bd] forHTTPHeaderField:@"Content-Type"];
+    [rq setValue:@"Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148" forHTTPHeaderField:@"User-Agent"];
     rq.HTTPBody = body;
     [[NSURLSession.sharedSession dataTaskWithRequest:rq completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
-        NSString *s = d ? [[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : nil;
-        NSURL *u = [s hasPrefix:@"https://"] ? [NSURL URLWithString:s] : nil;
-        NSString *res = (u && CSHostAllowed(u)) ? s : nil;
-        if (res) {
-            NSMutableDictionary *c = [[ud dictionaryForKey:@"cs_upload_cache"] mutableCopy] ?: [NSMutableDictionary dictionary];
-            c[path] = @{@"url": res, @"ts": @([NSDate date].timeIntervalSince1970)};
-            [ud setObject:c forKey:@"cs_upload_cache"];
-        }
-        dispatch_async(dispatch_get_main_queue(), ^{ done(res); });
+        NSInteger code = [r isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)r).statusCode : 0;
+        done(d, code, e ? e.localizedDescription : nil);
     }] resume];
+}
+
+static NSString *CSParseUpload(NSData *d, BOOL json) {
+    if (!d.length) return nil;
+    NSString *u = nil;
+    if (json) {
+        NSDictionary *j = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+        u = [j isKindOfClass:NSDictionary.class] ? j[@"data"][@"url"] : nil;
+        if ([u hasPrefix:@"http://"]) u = [@"https://" stringByAppendingString:[u substringFromIndex:7]];
+        if ([u containsString:@"tmpfiles.org/"] && ![u containsString:@"tmpfiles.org/dl/"])
+            u = [u stringByReplacingOccurrencesOfString:@"tmpfiles.org/" withString:@"tmpfiles.org/dl/"];
+    } else {
+        u = [[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    }
+    NSURL *nu = [u hasPrefix:@"https://"] ? [NSURL URLWithString:u] : nil;
+    return (nu && CSHostAllowed(nu)) ? u : nil;
+}
+
+static void CSUpload(NSString *path, void (^done)(NSString *url, NSString *why)) {
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    NSDictionary *hit = [ud dictionaryForKey:@"cs_upload_cache"][path];
+    if (hit && [NSDate date].timeIntervalSince1970 < [hit[@"exp"] doubleValue]) { done(hit[@"url"], nil); return; }
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (!data.length || data.length > 4000000) { done(nil, @"حجم الملف غير مناسب"); return; }
+
+    NSArray *providers = @[
+        @{@"n": @"litterbox", @"u": @"https://litterbox.catbox.moe/resources/internals/api.php",
+          @"f": @{@"reqtype": @"fileupload", @"time": @"72h"}, @"ff": @"fileToUpload", @"ttl": @(68 * 3600), @"json": @NO},
+        @{@"n": @"catbox", @"u": @"https://catbox.moe/user/api.php",
+          @"f": @{@"reqtype": @"fileupload"}, @"ff": @"fileToUpload", @"ttl": @(30 * 24 * 3600), @"json": @NO},
+        @{@"n": @"tmpfiles", @"u": @"https://tmpfiles.org/api/v1/upload",
+          @"f": @{}, @"ff": @"file", @"ttl": @(50 * 60), @"json": @YES},
+    ];
+    NSMutableArray *why = [NSMutableArray array];
+    __block void (^try_)(NSUInteger);
+    try_ = ^(NSUInteger i) {
+        if (i >= providers.count) {
+            NSString *w = [why componentsJoinedByString:@" | "];
+            dispatch_async(dispatch_get_main_queue(), ^{ done(nil, w); });
+            try_ = nil;
+            return;
+        }
+        NSDictionary *p = providers[i];
+        CSPostFile(p[@"u"], p[@"f"], p[@"ff"], path, data, ^(NSData *resp, NSInteger code, NSString *err) {
+            NSString *url = (code >= 200 && code < 300) ? CSParseUpload(resp, [p[@"json"] boolValue]) : nil;
+            if (url) {
+                NSMutableDictionary *c = [[ud dictionaryForKey:@"cs_upload_cache"] mutableCopy] ?: [NSMutableDictionary dictionary];
+                c[path] = @{@"url": url, @"exp": @([NSDate date].timeIntervalSince1970 + [p[@"ttl"] doubleValue])};
+                [ud setObject:c forKey:@"cs_upload_cache"];
+                dispatch_async(dispatch_get_main_queue(), ^{ done(url, nil); });
+                try_ = nil;
+                return;
+            }
+            NSString *snip = resp.length ? [[[NSString alloc] initWithData:[resp subdataWithRange:NSMakeRange(0, MIN((NSUInteger)40, resp.length))] encoding:NSUTF8StringEncoding] ?: @"" stringByReplacingOccurrencesOfString:@"\n" withString:@" "] : @"";
+            [why addObject:[NSString stringWithFormat:@"%@: %@", p[@"n"], err ?: [NSString stringWithFormat:@"HTTP %ld %@", (long)code, snip]]];
+            try_(i + 1);
+        });
+    };
+    try_(0);
 }
 
 #pragma mark - Message rendering
@@ -677,10 +726,15 @@ static void CSPlaceSheet(UIView *panel) {
     _busy = YES;
     [self say:@"جاري رفع الستيكر…"];
     __weak CSSheet *ws = self;
-    CSUpload(path, ^(NSString *url) {
+    CSUpload(path, ^(NSString *url, NSString *why) {
         ws.busy = NO;
         NSString *tok = url ? [kImg stringByAppendingString:url] : nil;
-        if (!tok || tok.length > 295) { [ws say:@"فشل رفع الستيكر. تحقق من الإنترنت أو جرب صورة أصغر (أقل من 4MB)"]; return; }
+        if (!tok || tok.length > 295) {
+            NSString *w = why.length ? why : @"رابط طويل";
+            if (w.length > 180) w = [w substringToIndex:180];
+            [ws say:[@"فشل رفع الستيكر: " stringByAppendingString:w]];
+            return;
+        }
         [ws send:tok];
     });
 }
